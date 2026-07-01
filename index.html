@@ -103,6 +103,14 @@ small{color:var(--muted);}
       <div class="field"><span>ID do participante</span><input id="subjId" placeholder="anônimo" style="background:var(--panel2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:6px 10px;text-align:right;width:55%"></div>
       <div class="field"><span>Itens do bloco principal</span><span class="mono" id="nItemsLbl">45</span></div>
       <div class="field"><span>Semente (forma)</span><span class="mono" id="seedLbl">—</span></div>
+      <small>Dica: informe o mesmo ID em sessões futuras para reaproveitar a calibração de voz.</small>
+    </div>
+    <div class="card" id="storagePanel" style="display:none">
+      <div class="field"><span>💾 Dados locais (neste aparelho)</span><span class="mono" id="storageCount">0 sessões</span></div>
+      <div class="row">
+        <button class="btn secondary" id="manageData">Gerenciar dados</button>
+        <button class="btn ghost" id="exportAllTop">Exportar tudo</button>
+      </div>
     </div>
     <button class="btn" id="startBtn" disabled>Selecione uma modalidade</button>
   </section>
@@ -189,11 +197,27 @@ small{color:var(--muted);}
       <h2>Qualidade da sessão</h2>
       <div id="qcSummary"></div>
     </div>
+    <p><small>✔ Sessão salva localmente (IndexedDB). Os dados permanecem no aparelho até você exportar ou apagar.</small></p>
     <div class="row">
       <button class="btn" id="exportJson">Exportar JSON</button>
       <button class="btn secondary" id="exportCsv">Exportar CSV</button>
     </div>
-    <button class="btn ghost" id="restart" style="margin-top:10px">Nova sessão</button>
+    <div class="row">
+      <button class="btn ghost" id="openStorageFromResults">Sessões salvas</button>
+      <button class="btn ghost" id="restart">Nova sessão</button>
+    </div>
+  </section>
+
+  <!-- 8. Dados salvos (IndexedDB) -->
+  <section id="storageScreen" class="screen">
+    <h1>Dados salvos</h1>
+    <p>Sessões registradas neste dispositivo. Nada é enviado a servidores — a exportação gera arquivos que você compartilha manualmente.</p>
+    <div id="storageList"></div>
+    <div class="row">
+      <button class="btn secondary" id="exportAllBtn">Exportar tudo (JSON)</button>
+      <button class="btn ghost" id="clearAllBtn">Apagar tudo</button>
+    </div>
+    <button class="btn ghost" id="storageBack" style="margin-top:10px">Voltar</button>
   </section>
 
 </div>
@@ -216,7 +240,15 @@ const CFG = {
   nBaseline: 12,         // bloco de resposta direta (baseline motor/articulatório)
   anticipMs: 180,        // RT abaixo disto = antecipação (flag)
   timeoutMs: 8000,       // sem resposta
-  vadLevelUpdateFrames: 8
+  vadLevelUpdateFrames: 8,
+  // --- reconhecedor de dígitos on-device (MFCC + DTW, dependente do falante) ---
+  enrollRoundsFresh: 2,       // repetições de 1..9 na 1ª calibração (mais robusto)
+  enrollRoundsReuse: 1,       // repetições quando reaproveita templates salvos
+  maxTemplatesPerDigit: 3,    // teto de templates por dígito (adaptação entre sessões)
+  recogMinConfidence: 0.12,   // margem mínima; abaixo disso → recognition_uncertain
+  // --- persistência ---
+  dbName: 'sdmt-digital',
+  dbVersion: 1
 };
 
 /* ---------- Clock: relógio de alta resolução + refresh + onset de paint ---------- */
@@ -341,26 +373,105 @@ document.addEventListener('visibilitychange', ()=>{ if(document.hidden){ QC.sess
 window.addEventListener('blur', ()=>{ if(App.current) App.current.flags.add('focus_lost'); });
 if(screen.orientation) screen.orientation.addEventListener('change', ()=>{ QC.session.orientation_changes++; if(App.current) App.current.flags.add('orientation_change'); });
 
-/* ---------- Áudio: VAD (AudioWorklet) + reconhecimento de dígitos ---------- */
+/* ---------- Persistência local (IndexedDB): trial-a-trial + sessões + voz ----------
+   Registro durável para uso remoto não supervisionado: cada trial é gravado ao
+   ser fechado (resiliente a fechamento/queda do app), a sessão é gravada como
+   stub no início e atualizada no fim, e os templates de voz do participante
+   persistem entre sessões (calibração reaproveitável). Nada sai do aparelho. */
+const DB = {
+  db:null,
+  open(){
+    return new Promise((res)=>{
+      if(!('indexedDB' in window) || !window.indexedDB){ this.db=null; return res(null); }
+      let req; try{ req=indexedDB.open(CFG.dbName, CFG.dbVersion); }catch(e){ this.db=null; return res(null); }
+      req.onupgradeneeded=(e)=>{ const db=e.target.result;
+        if(!db.objectStoreNames.contains('sessions')) db.createObjectStore('sessions',{keyPath:'session_id'});
+        if(!db.objectStoreNames.contains('trials')){ const s=db.createObjectStore('trials',{keyPath:'pk', autoIncrement:true}); s.createIndex('by_session','session_id',{unique:false}); }
+        if(!db.objectStoreNames.contains('voice_templates')) db.createObjectStore('voice_templates',{keyPath:'subject_id'});
+      };
+      req.onsuccess=(e)=>{ this.db=e.target.result; res(this.db); };
+      req.onerror=()=>{ this.db=null; res(null); };
+    });
+  },
+  _store(name,mode){ return this.db.transaction(name,mode).objectStore(name); },
+  _put(store,val){ return new Promise((res)=>{ if(!this.db) return res(false); try{ const r=this._store(store,'readwrite').put(val); r.onsuccess=()=>res(true); r.onerror=()=>res(false); }catch(e){ res(false); } }); },
+  _get(store,key){ return new Promise((res)=>{ if(!this.db) return res(null); try{ const r=this._store(store,'readonly').get(key); r.onsuccess=()=>res(r.result||null); r.onerror=()=>res(null); }catch(e){ res(null); } }); },
+  putTrial(tr){ return this._put('trials', tr); },
+  putSession(rec){ return this._put('sessions', rec); },
+  getSession(id){ return this._get('sessions', id); },
+  listSessions(){ return new Promise((res)=>{ if(!this.db) return res([]); const out=[]; try{ const r=this._store('sessions','readonly').openCursor(); r.onsuccess=(e)=>{ const c=e.target.result; if(c){ out.push(c.value); c.continue(); } else res(out); }; r.onerror=()=>res([]); }catch(e){ res([]); } }); },
+  getTrials(session_id){ return new Promise((res)=>{ if(!this.db) return res([]); const out=[]; try{ const idx=this._store('trials','readonly').index('by_session'); const r=idx.openCursor(IDBKeyRange.only(session_id)); r.onsuccess=(e)=>{ const c=e.target.result; if(c){ out.push(c.value); c.continue(); } else { out.sort((a,b)=>(a.pk||0)-(b.pk||0)); res(out); } }; r.onerror=()=>res([]); }catch(e){ res([]); } }); },
+  deleteSession(session_id){ return new Promise((res)=>{ if(!this.db) return res(false); try{
+      const tx=this.db.transaction(['sessions','trials'],'readwrite');
+      tx.objectStore('sessions').delete(session_id);
+      const r=tx.objectStore('trials').index('by_session').openCursor(IDBKeyRange.only(session_id));
+      r.onsuccess=(e)=>{ const c=e.target.result; if(c){ c.delete(); c.continue(); } };
+      tx.oncomplete=()=>res(true); tx.onerror=()=>res(false);
+    }catch(e){ res(false); } }); },
+  clearAll(){ return new Promise((res)=>{ if(!this.db) return res(false); try{
+      const tx=this.db.transaction(['sessions','trials','voice_templates'],'readwrite');
+      tx.objectStore('sessions').clear(); tx.objectStore('trials').clear(); tx.objectStore('voice_templates').clear();
+      tx.oncomplete=()=>res(true); tx.onerror=()=>res(false);
+    }catch(e){ res(false); } }); },
+  saveTemplates(subject_id, data){ if(!subject_id) return Promise.resolve(false); return this._put('voice_templates', {subject_id, updated:Date.now(), data}); },
+  loadTemplates(subject_id){ return new Promise((res)=>{ if(!subject_id) return res(null); this._get('voice_templates', subject_id).then(r=>res(r?r.data:null)); }); }
+};
+
+/* ---------- Áudio: VAD (AudioWorklet) + segmentação + reconhecimento ----------
+   O worklet detecta onset/offset de voz (timing puro) E extrai o segmento de
+   áudio falado (onset..offset com pré/pós-roll) para o reconhecedor on-device.
+   Princípio: TEMPO vem do VAD (relógio do AudioContext); IDENTIDADE vem do
+   reconhecedor (MFCC+DTW on-device) e/ou da Web Speech como reforço. */
 const Audio = {
-  ctx:null, stream:null, node:null, gain:0, noiseFloor:0.004, threshold:0.02,
-  onOnset:null, onOffset:null, onLevel:null, lastOnsetCtx:null,
+  ctx:null, stream:null, node:null, gain:0, noiseFloor:0.004, threshold:0.02, sampleRate:null,
+  onOnset:null, onOffset:null, onLevel:null, onSegment:null, lastOnsetCtx:null,
   async init(){
     const AC = window.AudioContext||window.webkitAudioContext;
     this.ctx = new AC();
+    try{ if(this.ctx.state==='suspended') await this.ctx.resume(); }catch(e){}
+    this.sampleRate = this.ctx.sampleRate;
     Device.profile.audio_sample_rate = this.ctx.sampleRate;
     this.stream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true, noiseSuppression:false, autoGainControl:false}});
     const src = this.ctx.createMediaStreamSource(this.stream);
     const workletCode = `
       class VAD extends AudioWorkletProcessor{
-        constructor(){ super(); this.speaking=false; this.thr=0.02; this.hang=0; this.hangFrames=6; this.c=0;
-          this.port.onmessage=(e)=>{ if(e.data&&e.data.thr!=null) this.thr=e.data.thr; }; }
-        process(inputs){ const inp=inputs[0]; if(inp&&inp[0]){ const ch=inp[0]; let s=0; for(let i=0;i<ch.length;i++) s+=ch[i]*ch[i];
-          const rms=Math.sqrt(s/ch.length);
-          if(rms>this.thr){ if(!this.speaking){ this.speaking=true; this.port.postMessage({type:'onset',t:currentTime,rms}); } this.hang=this.hangFrames; }
-          else if(this.speaking){ if(this.hang>0)this.hang--; else { this.speaking=false; this.port.postMessage({type:'offset',t:currentTime,rms}); } }
-          if((this.c++ % ${CFG.vadLevelUpdateFrames})===0) this.port.postMessage({type:'level',rms,t:currentTime});
-        } return true; }
+        constructor(){ super();
+          this.speaking=false; this.thr=0.02; this.c=0;
+          this.hangMax=Math.max(1, Math.round(0.12*sampleRate/128)); this.hang=0; // ~120ms de hangover (não corta pausas curtas na palavra)
+          this.pre=Math.round(0.08*sampleRate); this.post=Math.round(0.03*sampleRate); // pré/pós-roll do segmento
+          this.N=Math.max(1, Math.ceil(2.2*sampleRate)); this.ring=new Float32Array(this.N); // ring buffer ~2.2s
+          this.wpos=0; this.onsetSample=0; this.lastAbove=0;
+          this.port.onmessage=(e)=>{ if(e.data&&e.data.thr!=null) this.thr=e.data.thr; };
+        }
+        process(inputs){
+          const inp=inputs[0];
+          if(inp&&inp[0]){ const ch=inp[0]; const n=ch.length;
+            for(let i=0;i<n;i++){ this.ring[(this.wpos+i)%this.N]=ch[i]; } // grava no ring buffer
+            const startSample=this.wpos; this.wpos+=n;
+            let s=0; for(let i=0;i<n;i++) s+=ch[i]*ch[i];
+            const rms=Math.sqrt(s/n);
+            if(rms>this.thr){
+              this.lastAbove=this.wpos;
+              if(!this.speaking){ this.speaking=true; this.onsetSample=startSample; this.port.postMessage({type:'onset',t:currentTime,rms}); }
+              this.hang=this.hangMax;
+            } else if(this.speaking){
+              if(this.hang>0){ this.hang--; }
+              else { this.speaking=false;
+                // offset no último quadro acima do limiar (não inclui o hangover)
+                const tOff=currentTime-(this.wpos-this.lastAbove)/sampleRate;
+                this.port.postMessage({type:'offset',t:tOff,rms});
+                // extrai o segmento falado do ring buffer
+                const from=Math.max(this.onsetSample-this.pre, this.wpos-this.N+1);
+                const to=Math.min(this.lastAbove+this.post, this.wpos);
+                const len=Math.max(0,to-from); const seg=new Float32Array(len);
+                for(let i=0;i<len;i++){ let idx=(from+i)%this.N; if(idx<0) idx+=this.N; seg[i]=this.ring[idx]; }
+                if(len>0) this.port.postMessage({type:'segment',samples:seg,sr:sampleRate,len:len},[seg.buffer]);
+              }
+            }
+            if((this.c++ % ${CFG.vadLevelUpdateFrames})===0) this.port.postMessage({type:'level',rms,t:currentTime});
+          }
+          return true;
+        }
       }
       registerProcessor('vad', VAD);`;
     const url = URL.createObjectURL(new Blob([workletCode],{type:'application/javascript'}));
@@ -371,9 +482,10 @@ const Audio = {
       if(m.type==='level'){ this.gain=m.rms; this.onLevel&&this.onLevel(m.rms); }
       else if(m.type==='onset'){ this.lastOnsetCtx=m.t; this.onOnset&&this.onOnset(m.t); }
       else if(m.type==='offset'){ this.onOffset&&this.onOffset(m.t); }
+      else if(m.type==='segment'){ this.onSegment&&this.onSegment({samples:m.samples, sr:m.sr, len:m.len}); }
     };
     src.connect(this.node);
-    // reconhecimento (Web Speech), opcional
+    // reconhecimento (Web Speech), opcional — usado como reforço quando existir
     this.initRecognition();
     return true;
   },
@@ -407,6 +519,155 @@ function wordToDigit(t){
   return null;
 }
 
+/* =====================================================================
+   Reconhecedor de dígitos ON-DEVICE (offline, multiplataforma / iOS)
+   ---------------------------------------------------------------------
+   Abordagem: MFCC + DTW, DEPENDENTE DO FALANTE. A calibração de abertura
+   (§3.1) já faz o sujeito dizer 1..9 — usamos essas gravações como templates.
+   No teste, a fala capturada é comparada por Dynamic Time Warping a cada
+   template e escolhe-se o dígito mais próximo, com confiança pela margem.
+   Vantagens: 100% no aparelho (funciona no Safari/iOS, que não expõe ASR),
+   vocabulário fechado, independente de idioma (é a voz do próprio sujeito).
+   ===================================================================== */
+
+/* ---------- FFT radix-2 iterativa (in-place, complexa) ---------- */
+function FFT(n){
+  this.n=n; this.levels=Math.log2(n)|0;
+  this.cos=new Float32Array(n>>1); this.sin=new Float32Array(n>>1);
+  for(let i=0;i<(n>>1);i++){ this.cos[i]=Math.cos(2*Math.PI*i/n); this.sin[i]=-Math.sin(2*Math.PI*i/n); }
+  this.rev=new Uint32Array(n);
+  for(let i=0;i<n;i++){ let x=i,r=0; for(let j=0;j<this.levels;j++){ r=(r<<1)|(x&1); x>>=1; } this.rev[i]=r>>>0; }
+}
+FFT.prototype.transform=function(re,im){
+  const n=this.n, rev=this.rev, cos=this.cos, sin=this.sin;
+  for(let i=0;i<n;i++){ const j=rev[i]; if(j>i){ let tr=re[i];re[i]=re[j];re[j]=tr; let ti=im[i];im[i]=im[j];im[j]=ti; } }
+  for(let size=2; size<=n; size<<=1){ const half=size>>1, step=n/size;
+    for(let i=0;i<n;i+=size){ for(let k=0,ti=0;k<half;k++,ti+=step){ const c=cos[ti], s=sin[ti];
+      const a=i+k, b=a+half; const tre=re[b]*c-im[b]*s, tim=re[b]*s+im[b]*c;
+      re[b]=re[a]-tre; im[b]=im[a]-tim; re[a]+=tre; im[a]+=tim; } } }
+};
+function nextPow2(n){ let p=1; while(p<n) p<<=1; return p; }
+function hamming(n){ const w=new Float32Array(n); for(let i=0;i<n;i++) w[i]=0.54-0.46*Math.cos(2*Math.PI*i/(n-1)); return w; }
+function melBank(nMel, fftSize, sr, fmin, fmax){
+  const hz2mel=(f)=>1127*Math.log(1+f/700), mel2hz=(m)=>700*(Math.exp(m/1127)-1);
+  const powBins=(fftSize>>1)+1, mMin=hz2mel(fmin), mMax=hz2mel(fmax);
+  const pts=new Float64Array(nMel+2);
+  for(let i=0;i<nMel+2;i++){ const mel=mMin+(mMax-mMin)*i/(nMel+1); pts[i]=Math.floor((fftSize+1)*mel2hz(mel)/sr); }
+  const banks=[];
+  for(let m=1;m<=nMel;m++){ const l=pts[m-1], c=pts[m], r=pts[m+1];
+    const start=Math.max(0,l|0), end=Math.min(powBins, (r|0)+1), w=new Float32Array(Math.max(0,end-start));
+    for(let k=start;k<end;k++){ let v=0; if(k<c && c>l) v=(k-l)/(c-l); else if(k>=c && r>c) v=(r-k)/(r-c); w[k-start]=v>0?v:0; }
+    banks.push({start,end,w});
+  }
+  return banks;
+}
+
+/* ---------- Extrator de MFCC ---------- */
+const Features = {
+  sr:null, frameLen:0, hop:0, fftSize:0, nMel:26, nKeep:13, fmin:80, fmax:8000,
+  _win:null, _mel:null, _fft:null, _ready:false,
+  init(sr){
+    if(this._ready && this.sr===sr) return;
+    this.sr=sr;
+    this.frameLen=Math.max(64, Math.round(0.025*sr));
+    this.hop=Math.max(1, Math.round(0.010*sr));
+    this.fftSize=nextPow2(this.frameLen);
+    this.fmax=Math.min(8000, sr/2);
+    this._win=hamming(this.frameLen);
+    this._fft=new FFT(this.fftSize);
+    this._mel=melBank(this.nMel, this.fftSize, sr, this.fmin, this.fmax);
+    this._ready=true;
+  },
+  // samples: Float32Array (segmento de voz) → array de Float32Array(nKeep) por quadro (com CMN)
+  mfcc(samples, sr){
+    if(!this._ready || this.sr!==sr) this.init(sr);
+    const frameLen=this.frameLen, hop=this.hop, fftSize=this.fftSize, win=this._win, mel=this._mel, fft=this._fft, nMel=this.nMel, nKeep=this.nKeep;
+    if(!samples || samples.length<frameLen) return null;
+    const pe=new Float32Array(samples.length); pe[0]=samples[0];         // pré-ênfase
+    for(let i=1;i<samples.length;i++) pe[i]=samples[i]-0.97*samples[i-1];
+    const nFrames=1+Math.floor((pe.length-frameLen)/hop); if(nFrames<1) return null;
+    const powBins=(fftSize>>1)+1, re=new Float32Array(fftSize), im=new Float32Array(fftSize), frames=[];
+    for(let f=0; f<nFrames; f++){
+      const off=f*hop; re.fill(0); im.fill(0);
+      for(let i=0;i<frameLen;i++) re[i]=pe[off+i]*win[i];
+      fft.transform(re,im);
+      const c=new Float32Array(nKeep);
+      // energia log-mel → DCT-II direto
+      const melE=new Float32Array(nMel);
+      for(let m=0;m<nMel;m++){ const fb=mel[m], w=fb.w; let s=0; for(let k=fb.start;k<fb.end;k++){ const p=(re[k]*re[k]+im[k]*im[k])/fftSize; s+=p*w[k-fb.start]; } melE[m]=Math.log(s+1e-10); }
+      for(let j=0;j<nKeep;j++){ let s=0; for(let m=0;m<nMel;m++) s+=melE[m]*Math.cos(Math.PI*j*(m+0.5)/nMel); c[j]=s; }
+      frames.push(c);
+    }
+    // CMN: subtrai a média por coeficiente (reduz efeito de canal/dispositivo)
+    const mean=new Float32Array(nKeep);
+    for(const fr of frames) for(let j=0;j<nKeep;j++) mean[j]+=fr[j];
+    for(let j=0;j<nKeep;j++) mean[j]/=frames.length;
+    for(const fr of frames) for(let j=0;j<nKeep;j++) fr[j]-=mean[j];
+    // deltas (±2): captura a trajetória espectral (dinâmica da fala), invariante à média → discrimina dígitos
+    const K=2, denom=10, dim2=nKeep*2, out=[];
+    for(let t=0;t<frames.length;t++){
+      const v=new Float32Array(dim2); v.set(frames[t],0);
+      for(let j=0;j<nKeep;j++){ let s=0; for(let nn=1;nn<=K;nn++){ const tp=Math.min(frames.length-1,t+nn), tm=Math.max(0,t-nn); s+=nn*(frames[tp][j]-frames[tm][j]); } v[nKeep+j]=s/denom; }
+      out.push(v);
+    }
+    return out;
+  }
+};
+
+/* ---------- DTW (Sakoe-Chiba band) ---------- */
+function dtwDist(A,B){
+  const n=A.length, m=B.length; if(!n||!m) return Infinity;
+  const dim=A[0].length, INF=1e18;
+  const band=Math.floor(0.25*Math.max(n,m))+Math.abs(n-m)+2;
+  let prev=new Float64Array(m+1), cur=new Float64Array(m+1);
+  for(let j=0;j<=m;j++) prev[j]=INF; prev[0]=0;
+  for(let i=1;i<=n;i++){
+    const a=A[i-1]; const jlo=Math.max(1,i-band), jhi=Math.min(m,i+band);
+    cur[0]=INF; for(let j=1;j<jlo;j++) cur[j]=INF;
+    for(let j=jlo;j<=jhi;j++){
+      const b=B[j-1]; let d=0; for(let k=0;k<dim;k++){ const df=a[k]-b[k]; d+=df*df; }
+      let best=prev[j]; const c1=cur[j-1], c2=prev[j-1]; if(c1<best) best=c1; if(c2<best) best=c2;
+      cur[j]= best>=INF? INF : d+best;
+    }
+    for(let j=jhi+1;j<=m;j++) cur[j]=INF;
+    const tmp=prev; prev=cur; cur=tmp;
+  }
+  const total=prev[m]; return total>=INF? Infinity : total/(n+m);
+}
+
+/* ---------- Reconhecedor (banco de templates por dígito) ---------- */
+const Recognizer = {
+  sr:null, byDigit:{},
+  reset(){ this.byDigit={}; this.sr=null; },
+  setSampleRate(sr){ this.sr=sr; },
+  enroll(digit, seq){ if(!seq||!seq.length) return; const k=String(digit);
+    (this.byDigit[k]||(this.byDigit[k]=[])).push(seq);
+    if(this.byDigit[k].length>CFG.maxTemplatesPerDigit) this.byDigit[k]=this.byDigit[k].slice(-CFG.maxTemplatesPerDigit); },
+  digitsCovered(){ return Object.keys(this.byDigit).map(Number).sort((a,b)=>a-b); },
+  ready(expected){ const cov=new Set(this.digitsCovered()); return (expected||[]).every(d=>cov.has(d)); },
+  recognize(seq){
+    if(!seq) return null;
+    let best={digit:null,dist:Infinity}, second={digit:null,dist:Infinity};
+    for(const k of Object.keys(this.byDigit)){
+      let dmin=Infinity; for(const t of this.byDigit[k]){ const d=dtwDist(seq,t); if(d<dmin) dmin=d; }
+      if(dmin<best.dist){ second=best; best={digit:Number(k),dist:dmin}; }
+      else if(dmin<second.dist){ second={digit:Number(k),dist:dmin}; }
+    }
+    if(best.digit==null || best.dist===Infinity) return null;
+    const conf=(second.dist===Infinity)?1:Math.max(0,Math.min(1,(second.dist-best.dist)/(second.dist+1e-9)));
+    return {digit:best.digit, confidence:conf, best:best.dist, second:second.dist};
+  },
+  // serialização p/ IndexedDB (achata os quadros em Float32Array)
+  serialize(){ const out={sr:this.sr, fdim:null, digits:{}};
+    for(const k of Object.keys(this.byDigit)){ const arr=this.byDigit[k]; if(arr.length && out.fdim==null) out.fdim=arr[0][0].length;
+      out.digits[k]=arr.map(seq=>({n:seq.length, dim:seq[0].length, data:flattenSeq(seq)})); }
+    return out; },
+  load(obj){ this.reset(); if(!obj) return; this.sr=obj.sr||null;
+    for(const k of Object.keys(obj.digits||{})) this.byDigit[k]=obj.digits[k].map(t=>unflattenSeq(t.data,t.n,t.dim)); }
+};
+function flattenSeq(seq){ const n=seq.length, dim=seq[0].length, out=new Float32Array(n*dim); for(let i=0;i<n;i++) out.set(seq[i], i*dim); return out; }
+function unflattenSeq(data, n, dim){ const seq=[]; for(let i=0;i<n;i++) seq.push(data.subarray(i*dim,(i+1)*dim)); return seq; }
+
 /* ---------- Utilidades de DOM ---------- */
 const $=(id)=>document.getElementById(id);
 function show(screenId){ document.querySelectorAll('.screen').forEach(s=>s.classList.remove('active')); $(screenId).classList.add('active'); }
@@ -421,7 +682,7 @@ const App = {
   init(){
     Device.capture();
     Clock.estimateRefresh().then(hz=>{ Device.profile.refresh_hz_est=hz; });
-    this.session = { session_id: uuid(), started: new Date().toISOString(), app_version:'1.0.0' };
+    this.session = { session_id: uuid(), started: new Date().toISOString(), app_version:'1.1.0' };
     this.form = Forms.build(randomSeed(), {nItems: CFG.nMainItems});
     this.mainForm = this.form;
     $('seedLbl').textContent = this.form.seed;
@@ -430,6 +691,8 @@ const App = {
     this.bindDevice();
     this.bindSensor();
     this.bindResults();
+    this.bindStorage();
+    DB.open().then(()=>this.refreshStoragePanel());
   },
 
   bindWelcome(){
@@ -443,7 +706,9 @@ const App = {
     $('chooseKeypad').classList.toggle('secondary', m!=='keypad');
     const supported = m!=='oral' || Device.profile.audio_worklet;
     $('modalityNote').textContent = m==='oral'
-      ? (Device.profile.speech_recognition ? 'Voz: tempo por detecção de voz + reconhecimento de dígitos.' : 'Aviso: este navegador não expõe reconhecimento de fala; a via de voz registrará apenas o tempo (identidade a validar). Considere o teclado.')
+      ? (supported
+          ? 'Voz: tempo por detecção de voz (VAD) + reconhecimento de dígitos no próprio aparelho (offline, funciona no iOS)' + (Device.profile.speech_recognition ? '; reconhecimento do navegador usado como reforço.' : '.')
+          : 'Este navegador não suporta AudioWorklet — a via de voz é indisponível. Use o teclado.')
       : 'Teclado: tempo de decisão e tempo de movimento medidos separadamente (home-button).';
     $('startBtn').disabled=!supported; $('startBtn').textContent = supported?'Continuar':'Modalidade indisponível neste dispositivo';
   },
@@ -495,15 +760,27 @@ const App = {
     try{
       $('micStatus').textContent='iniciando microfone…';
       await Audio.init();
+      Features.init(Audio.sampleRate);
       $('micDot').classList.add('live'); $('micStatus').textContent='medindo ruído de fundo…';
       Audio.onLevel=(r)=>{ $('vadFill').style.width=Math.min(100, r*600)+'%'; };
       await Audio.calibrateNoise(1200);
-      // baseline articulatório: dizer 1..9
-      $('micStatus').textContent='diga cada número em voz alta';
+      // tenta reaproveitar templates de voz salvos do participante (mesma taxa de amostragem)
+      let reused=false;
+      const stored=await DB.loadTemplates(this.session.subject_id);
+      if(stored && stored.sr===Audio.sampleRate && stored.fdim===Features.nKeep*2 && stored.digits && Object.keys(stored.digits).length>=CFG.nPairs){ Recognizer.load(stored); reused=true; }
+      else { Recognizer.reset(); Recognizer.setSampleRate(Audio.sampleRate); }
+      const rounds = reused? CFG.enrollRoundsReuse : CFG.enrollRoundsFresh;
+      // baseline articulatório + enrolamento dos dígitos (dizer 1..9)
+      $('micStatus').textContent = reused? 'reaproveitando calibração de voz — confirme dizendo os números' : 'diga cada número em voz alta';
       Audio.startRecognition();
-      this.session.articulation_baseline = await this.measureArticulationBaseline();
+      this.session.articulation_baseline = await this.enrollAndBaseline(rounds);
       Audio.stopRecognition();
-      $('micStatus').textContent='calibração concluída';
+      // persiste templates (mescla novos + reaproveitados, com teto por dígito)
+      await DB.saveTemplates(this.session.subject_id, Recognizer.serialize());
+      const cov=Recognizer.digitsCovered();
+      this.session.voice_enrolled=cov.length; this.session.voice_reused=reused;
+      $('micStatus').textContent='calibração concluída ('+cov.length+'/'+CFG.nPairs+' dígitos'+(reused?', reaproveitada':'')+')';
+      if(cov.length<CFG.nPairs) $('micStatus').textContent+=' — alguns dígitos não foram captados; o reconhecimento pode falhar.';
       $('sensorNext').style.display='block';
     }catch(err){
       $('micStatus').textContent='falha ao acessar o microfone: '+(err.message||err);
@@ -512,24 +789,33 @@ const App = {
       this.modality='keypad'; $('sensorNext').style.display='block';
     }
   },
-  measureArticulationBaseline(){
-    // apresenta 1..9; para cada, mede onset→offset de voz
+  // Apresenta 1..9 por `rounds` rodadas: mede onset→offset (articulação por dígito)
+  // e captura o segmento de voz de cada dígito como template do reconhecedor.
+  enrollAndBaseline(rounds){
     return new Promise(resolve=>{
-      const seq=[1,2,3,4,5,6,7,8,9]; let i=0; const durs=[];
-      let onsetT=null;
-      const nextDigit=()=>{ if(i>=seq.length){ cleanup(); resolve({mean_ms: durs.length?mean(durs):null, n:durs.length}); return; }
-        $('calibDigitBig').textContent=seq[i]; onsetT=null; };
-      Audio.onOnset=(t)=>{ if(onsetT===null) onsetT=t; };
-      Audio.onOffset=(t)=>{ if(onsetT!==null){ durs.push((t-onsetT)*1000); onsetT=null; i++; setTimeout(nextDigit, 400); } };
-      const cleanup=()=>{ Audio.onOnset=null; Audio.onOffset=null; $('calibDigitBig').textContent=''; };
+      const base=[1,2,3,4,5,6,7,8,9], seq=[]; for(let r=0;r<rounds;r++) seq.push(...base);
+      let i=0, onsetT=null, active=false, awaitingSeg=false, curDigit=null, safety=null;
+      const perDigit={}, allDur=[];
+      const finishUp=(partial)=>{ cleanup(); const per={}; for(const d in perDigit) per[d]=round(mean(perDigit[d]),1);
+        resolve({mean_ms: allDur.length?round(mean(allDur),1):null, per_digit:per, n:allDur.length, rounds, partial:!!partial}); };
+      const advance=()=>{ if(safety){ clearTimeout(safety); safety=null; } i++; setTimeout(nextDigit, 350); };
+      const nextDigit=()=>{ if(i>=seq.length){ finishUp(false); return; }
+        curDigit=seq[i]; onsetT=null; awaitingSeg=false; active=true; $('calibDigitBig').textContent=curDigit; };
+      // `active` só é verdadeiro entre exibir o dígito e o seu offset → ignora ruído no intervalo
+      Audio.onOnset=(t)=>{ if(active && onsetT===null) onsetT=t; };
+      Audio.onOffset=(t)=>{ if(active && onsetT!==null){ active=false; const dur=(t-onsetT)*1000; (perDigit[curDigit]||(perDigit[curDigit]=[])).push(dur); allDur.push(dur); onsetT=null; awaitingSeg=true;
+        safety=setTimeout(()=>{ if(awaitingSeg){ awaitingSeg=false; advance(); } }, 350); } }; // caso o segmento não chegue
+      Audio.onSegment=(seg)=>{ if(awaitingSeg){ awaitingSeg=false; const mf=Features.mfcc(seg.samples, seg.sr); if(mf) Recognizer.enroll(curDigit, mf); advance(); } };
+      const cleanup=()=>{ Audio.onOnset=null; Audio.onOffset=null; Audio.onSegment=null; $('calibDigitBig').textContent=''; };
       nextDigit();
-      // segurança: encerra após 25s
-      setTimeout(()=>{ if(i<seq.length){ cleanup(); resolve({mean_ms: durs.length?mean(durs):null, n:durs.length, partial:true}); } }, 25000);
+      setTimeout(()=>{ if(i<seq.length) finishUp(true); }, 8000+rounds*9*3200); // segurança global
     });
   },
 
   /* ----- Sequência de blocos ----- */
   async beginProtocol(){
+    this.session.modality=this.modality; this.session.status='in_progress';
+    this.saveSessionRecord(); // stub durável antes de começar (uso de campo)
     this.blocks = [
       {name:'practice', tag:'Prática', title:'Prática', gated:true},
       {name:'baseline', tag:'Baseline motor', title:'Resposta direta'},
@@ -537,6 +823,22 @@ const App = {
     ];
     this.blockIdx=-1;
     this.nextBlock();
+  },
+  // Grava/atualiza o registro de sessão (metadados + agregados) no IndexedDB.
+  saveSessionRecord(){
+    const rec={
+      session_id:this.session.session_id, subject_id:this.session.subject_id||'anon',
+      modality:this.modality, status:this.session.status||'in_progress',
+      started:this.session.started, updated:Date.now(), app_version:this.session.app_version,
+      device:Device.profile, qc_session:QC.session,
+      form:{seed:this.mainForm.seed, key:this.mainForm.key.map(p=>({symbol:p.symbol.id, digit:p.digit}))},
+      articulation_baseline:this.session.articulation_baseline||null,
+      voice_enrolled:this.session.voice_enrolled||null, voice_reused:this.session.voice_reused||null,
+      derived:this.derived||null, recall:this.recall?this.recall.answers:null,
+      n_trials:this.trials.length
+    };
+    DB.putSession(rec).catch(()=>{});
+    return rec;
   },
   nextBlock(){
     this.blockIdx++;
@@ -641,23 +943,47 @@ const App = {
   /* ----- Oral ----- */
   buildOralHandlers(){ $('oralRepeat').onclick=()=>{ if(this.current){ this.current.flags.add('manual_repeat'); this.presentNext(); } }; },
   armOral(){
-    const cur=this.current; this._oralDone=false;
+    const cur=this.current; this._oralDone=false; cur._recog=null;
     Audio.lastDigit=null; Audio.lastConf=null; Audio.startRecognition();
     Audio.onLevel=(r)=>{ $('vadFill2').style.width=Math.min(100,r*600)+'%'; };
+    // TEMPO: onset de voz (relógio do AudioContext) — nunca a latência do reconhecedor
     Audio.onOnset=(ctxT)=>{ if(cur._armed && cur.response_onset_ms===null){ cur.response_onset_ms=Clock.now();
         cur._voiceOnsetCtx=ctxT; if(cur._stimCtx!=null) cur.rt_ms=(ctxT-cur._stimCtx)*1000; else cur.rt_ms=cur.response_onset_ms-cur.stimulus_onset_ms; } };
+    // IDENTIDADE (on-device): MFCC+DTW sobre o 1º segmento falado, assim que ele chega
+    Audio.onSegment=(seg)=>{ if(cur._armed && !cur._committed && !cur._recog){ const mf=Features.mfcc(seg.samples, seg.sr); if(mf) cur._recog = Recognizer.recognize(mf); } };
     Audio.onOffset=(ctxT)=>{ if(cur._armed && cur._voiceOnsetCtx!=null && !this._oralDone){ this._oralDone=true;
         cur.articulation_ms=(ctxT-cur._voiceOnsetCtx)*1000; cur.response_commit_ms=Clock.now();
-        // dá uma pequena janela para o reconhecimento resolver
-        setTimeout(()=>{ const d=Audio.lastDigit; cur.asr_confidence=Audio.lastConf;
-          if(d==null) cur.flags.add('recognition_uncertain'); this.commit(d,{}); }, 320); } };
+        // janela curta p/ o segmento (on-device, imediato) e/ou a Web Speech (mais lenta) resolverem
+        const wait = Audio.rec? 320 : 140;
+        setTimeout(()=>this.resolveOral(cur), wait); } };
+  },
+  // Funde reconhecedor on-device + Web Speech (quando houver) e decide a identidade.
+  resolveOral(cur){
+    if(!cur || cur._committed) return;
+    const od=cur._recog;
+    const ws=(Audio.lastDigit!=null)? {digit:Audio.lastDigit, confidence:Audio.lastConf} : null;
+    cur.response_digit_ondevice = od? od.digit : null;
+    cur.recognizer_confidence = od? round(od.confidence,3) : null;
+    cur.recognizer_best = od? round(od.best,3) : null;
+    cur.recognizer_margin = od? round(od.second-od.best,3) : null;
+    cur.response_digit_webspeech = ws? ws.digit : null;
+    cur.asr_confidence = ws? (ws.confidence!=null?round(ws.confidence,3):null) : null;
+    let digit=null, engine='none';
+    if(od && ws){ if(od.digit===ws.digit){ digit=od.digit; engine='fused'; }
+      else { cur.flags.add('recognition_conflict'); if((od.confidence||0) >= (ws.confidence||0)){ digit=od.digit; engine='ondevice'; } else { digit=ws.digit; engine='webspeech'; } } }
+    else if(od){ digit=od.digit; engine='ondevice'; }
+    else if(ws){ digit=ws.digit; engine='webspeech'; }
+    cur.recognizer_engine=engine;
+    if(digit==null) cur.flags.add('recognition_uncertain');
+    else if(engine==='ondevice' && od && od.confidence<CFG.recogMinConfidence) cur.flags.add('recognition_uncertain');
+    this.commit(digit,{});
   },
 
   /* ----- Fecha um trial ----- */
   commit(digit, opt){
     clearTimeout(this._to);
     const cur=this.current; if(!cur || cur._committed) return; cur._committed=true;
-    Audio.onOnset=null; Audio.onOffset=null;
+    Audio.onOnset=null; Audio.onOffset=null; Audio.onSegment=null;
     cur.response_digit = digit;
     cur.correct = (digit!=null && digit===cur.correct_digit);
     // flags de validade
@@ -666,8 +992,9 @@ const App = {
     if(document.hidden) cur.flags.add('focus_lost');
     cur.flags = Array.from(cur.flags);
     // limpa campos internos
-    ['_armed','_stimCtx','_voiceOnsetCtx','_committed'].forEach(k=>delete cur[k]);
+    ['_armed','_stimCtx','_voiceOnsetCtx','_committed','_recog'].forEach(k=>delete cur[k]);
     this.trials.push(cur);
+    DB.putTrial(Object.assign({}, cur)).catch(()=>{}); // persiste trial-a-trial (durável)
     // feedback (só na prática)
     const st=this.blockState;
     if(st.b.name==='practice'){ const fb=$('feedback'); if(cur.correct){ fb.textContent='✓'; fb.className='ok'; st.correct++; } else { fb.textContent='✗'; fb.className='no'; } }
@@ -707,6 +1034,9 @@ const App = {
   /* ----- Derivados + resultados ----- */
   finish(){
     this.computeDerived();
+    this.session.status='complete';
+    this.saveSessionRecord();          // registro final com derivados + recall
+    this.refreshStoragePanel();
     this.renderResults();
     show('resultsScreen');
   },
@@ -751,26 +1081,81 @@ const App = {
       ['Recall incidental', d.incidental_recall||'—']
     ].map(r=>'<div class="field"><span>'+r[0]+'</span><span class="mono">'+r[1]+'</span></div>').join('');
     const fl={}; this.trials.forEach(t=>t.flags.forEach(f=>fl[f]=(fl[f]||0)+1));
-    $('qcSummary').innerHTML=[
+    const rows=[
       ['Trials totais', this.trials.length],
       ['Perda de foco (sessão)', QC.session.focus_lost_events],
       ['Mudanças de orientação', QC.session.orientation_changes],
       ['Flags de trial', Object.keys(fl).length? Object.entries(fl).map(([k,v])=>k+':'+v).join(' · '):'nenhuma']
-    ].map(r=>'<div class="field"><span>'+r[0]+'</span><span class="mono">'+r[1]+'</span></div>').join('');
+    ];
+    if(this.modality==='oral'){
+      const eng={}; this.trials.forEach(t=>{ if(t.recognizer_engine) eng[t.recognizer_engine]=(eng[t.recognizer_engine]||0)+1; });
+      rows.push(['Reconhecimento (motor)', Object.keys(eng).length? Object.entries(eng).map(([k,v])=>k+':'+v).join(' · '):'—']);
+      rows.push(['Voz enrolada / reaproveitada', (this.session.voice_enrolled||0)+'/'+CFG.nPairs+(this.session.voice_reused?' (reuso)':'')]);
+    }
+    $('qcSummary').innerHTML=rows.map(r=>'<div class="field"><span>'+r[0]+'</span><span class="mono">'+r[1]+'</span></div>').join('');
   },
   bindResults(){
     $('exportJson').onclick=()=>this.exportJSON();
     $('exportCsv').onclick=()=>this.exportCSV();
     $('restart').onclick=()=>location.reload();
+    $('openStorageFromResults').onclick=()=>this.showStorage();
+  },
+
+  /* ----- Gestão de dados persistidos (IndexedDB) ----- */
+  bindStorage(){
+    $('manageData').onclick=()=>this.showStorage();
+    $('exportAllTop').onclick=()=>this.exportAllSessions();
+    $('storageBack').onclick=()=>show(this._storageReturn||'welcomeScreen');
+    $('exportAllBtn').onclick=()=>this.exportAllSessions();
+    $('clearAllBtn').onclick=()=>this.clearAllData();
+  },
+  async refreshStoragePanel(){
+    if(!DB.db){ $('storagePanel').style.display='none'; return; }
+    const list=await DB.listSessions(); const n=list.length;
+    $('storageCount').textContent = n+' '+(n===1?'sessão salva':'sessões salvas');
+    $('storagePanel').style.display = n>0? 'block':'none';
+  },
+  async showStorage(){
+    this._storageReturn = document.querySelector('.screen.active') ? document.querySelector('.screen.active').id : 'welcomeScreen';
+    const list=(await DB.listSessions()).sort((a,b)=>(b.updated||0)-(a.updated||0));
+    const el=$('storageList'); el.innerHTML='';
+    if(!list.length){ el.innerHTML='<p>Nenhuma sessão salva neste dispositivo.</p>'; }
+    list.forEach(s=>{
+      const div=document.createElement('div'); div.className='card';
+      const dt=new Date(s.started||s.updated||Date.now());
+      const acc=(s.derived&&s.derived.accuracy!=null)? s.derived.accuracy+'%':'—';
+      div.innerHTML='<div class="field"><span>'+(s.subject_id||'anon')+'</span><span class="mono">'+(s.modality==='oral'?'voz':(s.modality==='keypad'?'teclado':(s.modality||'—')))+'</span></div>'
+        +'<div class="field"><span>'+dt.toLocaleString()+'</span><span class="mono">'+(s.status==='complete'?'completa':'incompleta')+'</span></div>'
+        +'<div class="field"><span>Trials · acurácia</span><span class="mono">'+(s.n_trials!=null?s.n_trials:'—')+' · '+acc+'</span></div>';
+      const row=document.createElement('div'); row.className='row';
+      const ex=document.createElement('button'); ex.className='btn secondary'; ex.textContent='Exportar'; ex.onclick=()=>this.exportOneSession(s.session_id);
+      const del=document.createElement('button'); del.className='btn ghost'; del.textContent='Apagar';
+      del.onclick=async()=>{ await DB.deleteSession(s.session_id); this.refreshStoragePanel(); this.showStorage(); };
+      row.appendChild(ex); row.appendChild(del); div.appendChild(row); el.appendChild(div);
+    });
+    show('storageScreen');
+  },
+  async exportOneSession(id){
+    const s=await DB.getSession(id), tr=await DB.getTrials(id);
+    downloadBlob(JSON.stringify({schema:'sdmt-digital/1.1', session:s, trials:tr},null,2), 'sdmt_'+((s&&s.subject_id)||'anon')+'_'+String(id).slice(0,8)+'.json','application/json');
+  },
+  async exportAllSessions(){
+    const list=await DB.listSessions(), all=[];
+    for(const s of list){ all.push({session:s, trials:await DB.getTrials(s.session_id)}); }
+    downloadBlob(JSON.stringify({schema:'sdmt-digital/1.1-bundle', exported:new Date().toISOString(), n_sessions:all.length, sessions:all},null,2), 'sdmt_todas_'+Date.now()+'.json','application/json');
+  },
+  async clearAllData(){
+    if(!window.confirm('Apagar TODAS as sessões, trials e calibrações de voz salvas neste dispositivo? Esta ação é irreversível.')) return;
+    await DB.clearAll(); this.refreshStoragePanel(); this.showStorage();
   },
   packet(){
-    return { schema:'sdmt-digital/1.0', session:this.session, device:Device.profile,
+    return { schema:'sdmt-digital/1.1', session:this.session, device:Device.profile,
       qc_session:QC.session, form:{seed:this.mainForm.seed, key:this.mainForm.key.map(p=>({symbol:p.symbol.id,digit:p.digit}))},
       derived:this.derived, trials:this.trials, recall:this.recall?this.recall.answers:[] };
   },
   exportJSON(){ downloadBlob(JSON.stringify(this.packet(),null,2), 'sdmt_'+this.session.subject_id+'_'+Date.now()+'.json','application/json'); },
   exportCSV(){
-    const cols=['session_id','subject_id','block','modality','form_seed','trial_index','target_symbol','correct_digit','response_digit','correct','stimulus_onset_ms','response_onset_ms','response_commit_ms','rt_ms','decision_ms','movement_ms','articulation_ms','asr_confidence','flags'];
+    const cols=['session_id','subject_id','block','modality','form_seed','trial_index','target_symbol','correct_digit','response_digit','correct','stimulus_onset_ms','response_onset_ms','response_commit_ms','rt_ms','decision_ms','movement_ms','articulation_ms','response_digit_ondevice','response_digit_webspeech','recognizer_engine','recognizer_confidence','recognizer_margin','asr_confidence','flags'];
     const rows=this.trials.map(t=>cols.map(c=> c==='flags'? '"'+(t.flags||[]).join('|')+'"' : (t[c]==null?'':t[c]) ).join(','));
     downloadBlob([cols.join(',')].concat(rows).join('\n'), 'sdmt_'+this.session.subject_id+'_'+Date.now()+'.csv','text/csv');
   }
