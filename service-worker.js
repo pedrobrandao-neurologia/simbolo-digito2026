@@ -1,5 +1,5 @@
 /* Service worker — cache offline do teste SDMT digital */
-const CACHE = 'sdmt-digital-v1';
+const CACHE = 'sdmt-digital-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -10,8 +10,11 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (e) => {
+  // cache resiliente: um asset ausente (ex.: ícone) não deve abortar a instalação
   e.waitUntil(
-    caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting())
+    caches.open(CACHE).then((c) => Promise.all(
+      ASSETS.map((a) => c.add(a).catch(() => null))
+    )).then(() => self.skipWaiting())
   );
 });
 
